@@ -32,6 +32,11 @@ from akl import constants, platforms, settings
 from akl.utils import io, net, kodi, text
 from akl.scrapers import Scraper
 from akl.api import ROMObj, MetaDataObj
+from resources.lib.title_matching import (
+    match_title, get_fallback_queries,
+    get_parent_title, classify_parent_title,
+    choose_safe_search_title
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,28 +65,28 @@ logger = logging.getLogger(__name__)
 # languesListe.php : Liste des langues
 # classificationListe.php : Liste des Classification (Game Rating)
 #
-# mediaGroup.php : Téléchargement des médias images des groupes de jeux
-# mediaCompagnie.php : Téléchargement des médias images des groupes de jeux
+# mediaGroup.php : T├⌐l├⌐chargement des m├⌐dias images des groupes de jeux
+# mediaCompagnie.php : T├⌐l├⌐chargement des m├⌐dias images des groupes de jeux
 #
-# systemesListe.php : Liste des systèmes / informations systèmes / informations médias systèmes
-# mediaSysteme.php : Téléchargement des médias images des systèmes
-# mediaVideoSysteme.php : Téléchargement des médias vidéos des systèmes
+# systemesListe.php : Liste des syst├¿mes / informations syst├¿mes / informations m├⌐dias syst├¿mes
+# mediaSysteme.php : T├⌐l├⌐chargement des m├⌐dias images des syst├¿mes
+# mediaVideoSysteme.php : T├⌐l├⌐chargement des m├⌐dias vid├⌐os des syst├¿mes
 #
-# jeuRecherche.php : Recherche d'un jeu avec son nom (retourne une table de jeux (limité a 30 jeux)
-#                    classés par probabilité)
-# jeuInfos.php : Informations sur un jeu / Médias d'un jeu
-# mediaJeu.php : Téléchargement des médias images des jeux
-# mediaVideoJeu.php : Téléchargement des médias vidéos des jeux
-# mediaManuelJeu.php : Téléchargement des manuels des jeux
+# jeuRecherche.php : Recherche d'un jeu avec son nom (retourne une table de jeux (limit├⌐ a 30 jeux)
+#                    class├⌐s par probabilit├⌐)
+# jeuInfos.php : Informations sur un jeu / M├⌐dias d'un jeu
+# mediaJeu.php : T├⌐l├⌐chargement des m├⌐dias images des jeux
+# mediaVideoJeu.php : T├⌐l├⌐chargement des m├⌐dias vid├⌐os des jeux
+# mediaManuelJeu.php : T├⌐l├⌐chargement des manuels des jeux
 #
-# botNote.php : Système pour l'automatisation d'envoi de note de jeu d'un membre ScreenScraper
-# botProposition.php : Système pour automatisation d'envoi de propositions d'infos ou de médias
+# botNote.php : Syst├¿me pour l'automatisation d'envoi de note de jeu d'un membre ScreenScraper
+# botProposition.php : Syst├¿me pour automatisation d'envoi de propositions d'infos ou de m├⌐dias
 #                      a ScreenScraper
 #
 # >>> Liste des types d'infos textuelles pour les jeux (modiftypeinfo) <<<
 # >>> Liste des types d'infos textuelles pour les roms (modiftypeinfo) <<<
 #
-# >>> Liste des types de média (regionsListe) <<<
+# >>> Liste des types de m├⌐dia (regionsListe) <<<
 # sstitle  Screenshot  Titre  png  obligatoire
 # ss       Screenshot         png  obligatoire
 # fanart   Fan Art            jpg
@@ -339,9 +344,32 @@ class ScreenScraper(Scraper):
         # Prepare data for scraping.
         rom_FN = rom.get_scanned_data_element_as_file('file')
 
-        if rom_FN is None: #or rom_checksums_FN is None:
-            logger.warning('Trying to scrape a non existing or virtual ROM file with Screenscraper')
-            return None
+        if rom_FN is None:
+            # Virtual games (for example, Steam entries) have no physical ROM.
+            # AKL supplies their display title as the search term.
+            scraper_platform = convert_AKL_platform_to_ScreenScraper(platform)
+            virtual_title = (search_term or rom.get_name() or '').strip()
+
+            if not virtual_title or virtual_title.isnumeric():
+                logger.warning(
+                    'ScreenScraper.get_candidates() Virtual game has no valid '
+                    'search title: "{}"'.format(virtual_title)
+                )
+                return None
+
+            logger.debug(
+                'ScreenScraper.get_candidates() Virtual game detected. '
+                'Using title search "{}"'.format(virtual_title)
+            )
+
+            return self._search_candidates_jeuRecherche(
+                search_term,
+                virtual_title,
+                platform,
+                scraper_platform,
+                status_dic,
+                virtual_game=True
+            )
 
         rompath = rom_FN.getPath()
         scraper_platform = convert_AKL_platform_to_ScreenScraper(platform)
@@ -383,17 +411,40 @@ class ScreenScraper(Scraper):
                 if '.' in rombase_noext:
                     rombase_noext = rombase_noext.rsplit('.', 1)[0]
 
+                parent_title = get_parent_title(rompath)
+                requested_title = choose_safe_search_title(
+                    rombase_noext,
+                    search_term or rombase_noext,
+                    parent_title
+                )
+
+                # The parent folder may provide an alternate title when a
+                # collection filename contains an internal ordering number.
+                # Classification does not authorize automatic matching.
+                parent_relationship = classify_parent_title(
+                    requested_title, parent_title
+                )
+
+                if parent_relationship == 'alternative':
+                    logger.debug(
+                        'ScreenScraper.get_candidates() '
+                        'Ambiguous parent-folder alternative "{}" for "{}"'.format(
+                            parent_title, requested_title
+                        )
+                    )
+
                 logger.debug(
                     'ScreenScraper.get_candidates() jeuInfos found no match. '
-                    'Falling back to name search "{}"'.format(rombase_noext)
+                    'Falling back to name search "{}"'.format(requested_title)
                 )
 
                 candidate_list = self._search_candidates_jeuRecherche(
                     search_term,
-                    rombase_noext,
+                    requested_title,
                     platform,
                     scraper_platform,
-                    status_dic
+                    status_dic,
+                    strict_title_match=True
                 )
 
         if not status_dic['status']:
@@ -1453,6 +1504,41 @@ class ScreenScraper(Scraper):
 
         return variants
 
+    def _get_virtual_title_search_variants(self, title, platform):
+        """Add conservative Steam/virtual-game edition fallbacks."""
+        import re as _re
+
+        variants = self._get_title_search_variants(title, platform)
+
+        def _add(value):
+            value = _re.sub(r'\s+', ' ', value).strip()
+            if value and value not in variants:
+                variants.append(value)
+
+        # Preserve all existing variants before trying simplified titles.
+        cleaned = _re.sub(r'[\u00AE\u2122]', '', title).strip()
+        _add(cleaned)
+
+        # Remove edition labels from the end, one at a time.
+        current = cleaned
+        suffixes = (
+            r'\s*[-:]?\s*Remastered\s*$',
+            r'\s+Edition\s*$',
+        )
+
+        for pattern in suffixes:
+            shortened = _re.sub(
+                pattern,
+                '',
+                current,
+                flags=_re.IGNORECASE
+            ).strip()
+            if shortened != current:
+                current = shortened
+                _add(current)
+
+        return variants
+
     def _search_candidates_jeuInfos(self, rom_FN:io.FileName, platform, scraper_platform, status_dic):
         # --- Test data ---
         # * Example from ScreenScraper API info page.
@@ -1562,7 +1648,8 @@ class ScreenScraper(Scraper):
     # checksum/filename-based jeuInfos lookup returns no candidate.
     def _search_candidates_jeuRecherche(
             self, search_term, rombase_noext,
-            platform, scraper_platform, status_dic):
+            platform, scraper_platform, status_dic,
+            virtual_game=False, strict_title_match=False):
 
         logger.debug(
             'ScreenScraper._search_candidates_jeuRecherche() '
@@ -1570,10 +1657,14 @@ class ScreenScraper(Scraper):
         )
 
         system_id = scraper_platform
-        variants = self._get_title_search_variants(
-            rombase_noext,
-            platform
-        )
+        if virtual_game:
+            variants = self._get_virtual_title_search_variants(
+                rombase_noext, platform
+            )
+        else:
+            variants = self._get_title_search_variants(
+                rombase_noext, platform
+            )
 
         logger.debug(
             'ScreenScraper._search_candidates_jeuRecherche() '
@@ -1623,6 +1714,31 @@ class ScreenScraper(Scraper):
             if not isinstance(jeu_list, list):
                 continue
 
+            # Temporary diagnostics: report structure without logging credentials.
+            logger.debug(
+                'ScreenScraper.jeuRecherche() response keys: {}'.format(
+                    sorted(response.keys())
+                )
+            )
+            logger.debug(
+                'ScreenScraper.jeuRecherche() jeux type: {}'.format(
+                    type(jeu_list).__name__
+                )
+            )
+            if jeu_list:
+                first_result = jeu_list[0]
+                logger.debug(
+                    'ScreenScraper.jeuRecherche() first result type: {}'.format(
+                        type(first_result).__name__
+                    )
+                )
+                if isinstance(first_result, dict):
+                    logger.debug(
+                        'ScreenScraper.jeuRecherche() first result keys: {}'.format(
+                            sorted(first_result.keys())
+                        )
+                    )
+
             logger.debug(
                 'ScreenScraper._search_candidates_jeuRecherche() '
                 'variant "{}" returned {} result(s)'.format(
@@ -1652,7 +1768,26 @@ class ScreenScraper(Scraper):
                 noms = jeu_dic.get('noms', [])
                 title = query_title
 
-                if (
+                if strict_title_match:
+                    matching_names = [
+                        name.get('text')
+                        for name in noms
+                        if isinstance(noms, list)
+                        and isinstance(name, dict)
+                        and match_title(rombase_noext, name.get('text'))
+                    ] if isinstance(noms, list) else []
+
+                    if not matching_names:
+                        logger.debug(
+                            'ScreenScraper._search_candidates_jeuRecherche() '
+                            'Rejecting game ID "{}": title does not match "{}"'.format(
+                                game_id, rombase_noext
+                            )
+                        )
+                        continue
+
+                    title = matching_names[0]
+                elif (
                     isinstance(noms, list) and
                     noms and
                     isinstance(noms[0], dict)
@@ -1669,6 +1804,9 @@ class ScreenScraper(Scraper):
                 candidate_list.append(candidate)
                 seen_ids.add(game_id)
 
+            if virtual_game and candidate_list:
+                break
+
         logger.debug(
             'ScreenScraper._search_candidates_jeuRecherche() '
             'Returning {} unique candidate(s)'.format(
@@ -1676,7 +1814,115 @@ class ScreenScraper(Scraper):
             )
         )
 
+        if not virtual_game and status_dic['status'] and not candidate_list:
+            logger.debug(
+                'ScreenScraper._search_candidates_jeuRecherche() '
+                'No exact-title candidates. Trying validated fallback.'
+            )
+
+            candidate_list = self._search_validated_fallback(
+                rombase_noext,
+                platform,
+                scraper_platform,
+                status_dic
+            )
+
         return candidate_list
+
+    def _search_validated_fallback(
+            self, original_title, platform, scraper_platform, status_dic):
+        """Search shorter titles, accepting only verified game-title matches."""
+
+        queries = get_fallback_queries(original_title)
+
+        logger.debug(
+            'ScreenScraper._search_validated_fallback() queries {}'.format(
+                queries
+            )
+        )
+
+        for query_title in queries:
+            url_tail = '&systemeid={}&recherche={}'.format(
+                scraper_platform, quote_plus(query_title)
+            )
+
+            url = (
+                ScreenScraper.URL_jeuRecherche +
+                self._get_common_SS_URL() +
+                url_tail
+            )
+
+            json_data = self._retrieve_URL_as_JSON(url, status_dic)
+
+            if not status_dic['status']:
+                return None
+
+            if not isinstance(json_data, dict):
+                continue
+
+            response = json_data.get('response', {})
+
+            if not isinstance(response, dict):
+                continue
+
+            games = response.get('jeux', [])
+
+            if not isinstance(games, list):
+                continue
+
+            validated = []
+            seen_ids = set()
+
+            for game in games:
+                if not isinstance(game, dict):
+                    continue
+
+                game_id = game.get('id')
+
+                if not game_id:
+                    continue
+
+                names = game.get('noms', [])
+
+                if not isinstance(names, list):
+                    continue
+
+                matching_names = [
+                    name.get('text')
+                    for name in names
+                    if isinstance(name, dict)
+                    and match_title(original_title, name.get('text'))
+                ]
+
+                if not matching_names:
+                    continue
+
+                game_id = str(game_id)
+
+                if game_id in seen_ids:
+                    continue
+
+                candidate = self._new_candidate_dic()
+                candidate['id'] = game_id
+                candidate['display_name'] = matching_names[0]
+                candidate['platform'] = platform
+                candidate['scraper_platform'] = scraper_platform
+                candidate['order'] = len(validated) + 1
+
+                validated.append(candidate)
+                seen_ids.add(game_id)
+
+                logger.debug(
+                    'ScreenScraper._search_validated_fallback() '
+                    'Accepted game ID "{}" title "{}"'.format(
+                        game_id, matching_names[0]
+                    )
+                )
+
+            if validated:
+                return validated
+
+        return []
 
     def _parse_meta_title(self, jeu_dic):
         try:
@@ -1727,21 +1973,24 @@ class ScreenScraper(Scraper):
         return constants.DEFAULT_META_DEVELOPER
 
     def _parse_meta_nplayers(self, jeu_dic):
-        nplayers_str = None
-        # EAFP Easier to ask for forgiveness than permission.
-        try:
-            nplayers_str:str = jeu_dic['joueurs']['text']
-        except KeyError:
-            pass
+        """Return the maximum supported local player count, if available."""
+        players = jeu_dic.get('joueurs')
+        if not isinstance(players, dict):
+            return constants.DEFAULT_META_NPLAYERS
 
-        if nplayers_str is None: return constants.DEFAULT_META_DEVELOPER
+        value = players.get('text')
+        if value is None:
+            return constants.DEFAULT_META_NPLAYERS
 
-        if nplayers_str.isnumeric():
-            return nplayers_str
+        value = str(value).strip()
+        if value.isdecimal():
+            return value
 
-        match = re.search(r'\d+-(\d+)', nplayers_str)
-        nplayers_str = match.group(1)
-        return nplayers_str
+        match = re.fullmatch(r'(\d+)\s*-\s*(\d+)', value)
+        if match:
+            return match.group(2)
+
+        return constants.DEFAULT_META_NPLAYERS
 
     # Do not working at the moment.
     def _parse_meta_esrb(self, jeu_dic):
