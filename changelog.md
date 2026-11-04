@@ -1,3 +1,13 @@
+## 1.3.3
+
+- Improved game-title matching and validated fallback searches.
+- Added stricter candidate validation to reduce incorrect game matches.
+- Preserved meaningful sequel numbers when comparing game titles.
+- Improved handling of parent-folder titles and numbered ROM filenames.
+- Added conservative search variants for Steam and other virtual games.
+- Added regression tests for title matching and search fallbacks.
+- Updated AKL Revival release branding.
+
 ## 1.3.2
 
 - Updated the AKL shared module dependency to version 1.4.1.
