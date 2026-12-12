@@ -1,3 +1,12 @@
+## 1.3.4
+
+- Added bulk ROM scraping support.
+- Integrated shared system scraper execution.
+- Improved Windows shortcut game identification across gaming platforms.
+- Improved preservation of shortcut titles during candidate selection and caching.
+- Improved handling of unavailable games, provider errors and cancelled requests.
+- Updated the AKL Library Module dependency to 1.4.6.
+
 ## 1.3.3
 
 - Improved game-title matching and validated fallback searches.

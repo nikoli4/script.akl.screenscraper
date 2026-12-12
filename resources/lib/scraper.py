@@ -334,6 +334,32 @@ class ScreenScraper(Scraper):
     # with the internal cache.
     # Search term is always None for this scraper. Rom file and ROM checksums are used
     # to search ROMs.
+    def prepare_cached_candidate(self, candidate, rom):
+        """Restore shortcut titles without changing cached dictionaries."""
+        if not isinstance(candidate, dict) or not candidate:
+            return candidate
+
+        rom_file = rom.get_scanned_data_element_as_file('file')
+        shortcut_title = None
+        if rom_file is not None:
+            filename = rom_file.getBase()
+            if isinstance(filename, str) and filename.lower().endswith('.lnk'):
+                title = filename[:-4]
+                if title.strip():
+                    shortcut_title = title
+
+        if shortcut_title is not None:
+            if candidate.get('shortcut_original_title') == shortcut_title:
+                return candidate
+            return dict(candidate, shortcut_original_title=shortcut_title)
+
+        if 'shortcut_original_title' in candidate:
+            prepared = dict(candidate)
+            prepared.pop('shortcut_original_title')
+            return prepared
+
+        return candidate
+
     def get_candidates(self, search_term:str, rom:ROMObj, platform, status_dic):
         # If the scraper is disabled return None and do not mark error in status_dic.
         # Candidate will not be introduced in the disk cache and will be scraped again.
@@ -382,18 +408,27 @@ class ScreenScraper(Scraper):
         #logger.debug('ScreenScraper.get_candidates() romchecksums "{}"'.format(romchecksums_path))
         logger.debug('ScreenScraper.get_candidates() AKL platform "{}"'.format(platform))
         logger.debug('ScreenScraper.get_candidates() SS platform  "{}"'.format(scraper_platform))
-        # Windows collections commonly use .lnk shortcuts rather than actual game files.
-        # Hashing the shortcut cannot identify the game in ScreenScraper, so use the
-        # name-search API for Microsoft Windows shortcuts and cache the top-ranked
-        # game's full metadata/media response. All other platforms/files retain the
-        # original checksum-based jeuInfos.php behaviour.
-        if platform == 'Microsoft Windows' and rom_FN.getBase().lower().endswith('.lnk'):
+        # Any gaming platform may use Windows .lnk shortcuts as launch targets.
+        # Hashing a shortcut cannot identify the game in ScreenScraper.
+        # Search by title using the ROM's assigned gaming platform instead.
+        # Non-shortcut files retain their existing ROM search behaviour.
+        if rom_FN.getBase().lower().endswith('.lnk'):
+            if scraper_platform == DEFAULT_PLAT_SCREENSCRAPER:
+                logger.warning(
+                    'ScreenScraper.get_candidates() '
+                    'Shortcut platform is unsupported: "{}"'.format(platform)
+                )
+                return []
             rombase_noext = rom_FN.getBase()[:-4]
-            # Preserve the user's AKL/shortcut title for display and sorting. The
-            # normalized ScreenScraper title is used only to identify the game.
-            self._windows_original_title = rombase_noext
             logger.debug('ScreenScraper.get_candidates() Windows shortcut detected. Using name search "{}"'.format(rombase_noext))
             candidate_list = self._search_windows_shortcut(search_term, rombase_noext, platform, scraper_platform, status_dic)
+            # Preserve the shortcut title with each candidate so it survives
+            # selection and disk caching without leaking into other games.
+            if status_dic['status'] and candidate_list:
+                candidate_list = [
+                    dict(candidate, shortcut_original_title=rombase_noext)
+                    for candidate in candidate_list
+                ]
         elif platform == 'Sony PlayStation 3' and self._is_ps3_eboot_path(rompath):
             ps3_title = self._get_ps3_folder_title(rompath)
             logger.debug('ScreenScraper.get_candidates() PS3 EBOOT detected. Using parent game-folder title "{}"'.format(ps3_title))
@@ -469,10 +504,16 @@ class ScreenScraper(Scraper):
 
         # --- Parse game metadata ---
         gamedata = self._new_gamedata_dic()
-        if hasattr(self, '_windows_original_title') and self._windows_original_title:
-            gamedata['title'] = self._windows_original_title
-            logger.debug('ScreenScraper.get_metadata() Preserving Windows shortcut title "{}"'.format(
-                self._windows_original_title))
+        selected_candidate = getattr(self, 'candidate', None)
+        shortcut_title = (
+            selected_candidate.get('shortcut_original_title')
+            if isinstance(selected_candidate, dict)
+            else None
+        )
+        if isinstance(shortcut_title, str) and shortcut_title.strip():
+            gamedata['title'] = shortcut_title
+            logger.debug('ScreenScraper.get_metadata() Preserving shortcut title "{}"'.format(
+                shortcut_title))
         else:
             gamedata['title'] = self._parse_meta_title(jeu_dic)
         gamedata['year']      = self._parse_meta_year(jeu_dic)
@@ -707,7 +748,7 @@ class ScreenScraper(Scraper):
         for media_type, asset_id in system_asset_mapping.items():
             candidates = [
                 media
-                for media in system_dic.get('medias', [])
+                for media in (system_dic.get('medias') or [])
                 if media.get('type') == media_type
             ]
 
@@ -776,7 +817,8 @@ class ScreenScraper(Scraper):
             system_name,
             asset_paths,
             scraper_settings=None,
-            progress_callback=None):
+            progress_callback=None,
+            pending_artwork=None):
 
         logger.info(
             'ScreenScraper.process_system() Processing system "{}".'.format(
@@ -801,8 +843,22 @@ class ScreenScraper(Scraper):
         if system_dic is None or not status_dic['status']:
             return None
 
+        if pending_artwork is None:
+            pending_artwork = []
+
+        if not isinstance(pending_artwork, list):
+            raise ValueError(
+                "Invalid pending system artwork inventory."
+            )
+
+        if pending_artwork:
+            raise ValueError(
+                "System artwork inventory must initially be empty."
+            )
+
         system_obj = MetaDataObj({
-            'assets': {}
+            'assets': {},
+            'pending_artwork': pending_artwork,
         })
 
         release_year = system_dic.get('datedebut')
@@ -871,6 +927,7 @@ class ScreenScraper(Scraper):
                 system_name,
                 asset_dir_FN,
                 status_dic,
+                pending_artwork=pending_artwork,
                 overwrite_existing=(
                     scraper_settings.overwrite_existing_assets
                     if scraper_settings is not None else False
@@ -903,7 +960,8 @@ class ScreenScraper(Scraper):
             system_name,
             asset_dir_FN,
             status_dic,
-            overwrite_existing=False):
+            overwrite_existing=False,
+            pending_artwork=None):
 
         if selected_asset is None or asset_dir_FN is None:
             return None
@@ -965,26 +1023,74 @@ class ScreenScraper(Scraper):
             '.' + image_ext
         )
 
-        if not overwrite_existing and image_local_path.exists():
-            logger.info(
-                'ScreenScraper.download_system_asset() '
-                'Keeping existing {} artwork for "{}".'.format(
-                    asset_id,
-                    system_name
-                )
-            )
-            return image_local_path
-
         logger.debug(
             'ScreenScraper.download_system_asset() '
             'Downloading {} asset.'.format(asset_id)
         )
 
         try:
-            image_local_path = self.download_image(
-                image_url,
-                image_local_path
+            from pathlib import Path
+            from akl.bulk_artwork import (
+                stage_bulk_artwork,
+                bulk_asset_extension_supported,
             )
+
+            if not isinstance(pending_artwork, list):
+                raise ValueError(
+                    "Missing pending system artwork inventory."
+                )
+
+            destination = Path(
+                image_local_path.getPathTranslated()
+            )
+
+            if not bulk_asset_extension_supported(
+                asset_id,
+                destination.suffix.lower()
+            ):
+                raise ValueError(
+                    "Unsupported system artwork extension."
+                )
+
+            if destination.is_symlink():
+                raise ValueError(
+                    "Unsafe system artwork destination."
+                )
+
+            if destination.exists() and not overwrite_existing:
+                logger.info(
+                    'SYSTEM_SCRAPE: Existing artwork protected '
+                    'for asset "%s".',
+                    asset_id
+                )
+                return None
+
+            temporary_path = None
+
+            try:
+                temporary_path = stage_bulk_artwork(
+                    image_url,
+                    str(destination)
+                )
+
+                pending_artwork.append({
+                    'asset_id': asset_id,
+                    'final_path': str(destination),
+                    'temporary_path': temporary_path,
+                })
+
+                temporary_path = None
+
+                logger.info(
+                    'SYSTEM_SCRAPE: Staged artwork for asset "%s".',
+                    asset_id
+                )
+
+            finally:
+                if temporary_path is not None:
+                    Path(temporary_path).unlink(
+                        missing_ok=True
+                    )
         except Exception:
             logger.exception(
                 'ScreenScraper.download_system_asset() '
@@ -1085,9 +1191,9 @@ class ScreenScraper(Scraper):
             json_data = self._retrieve_URL_as_JSON(url, status_dic)
 
             if not status_dic['status']:
-                # A 404 for one variant should not prevent later safe fallbacks.
-                status_dic['status'] = True
-                continue
+                # HTTP 404 is already handled as a normal no-match.
+                # Genuine errors and cancellation must stop the search.
+                return None
 
             if not isinstance(json_data, dict):
                 continue
@@ -1206,8 +1312,7 @@ class ScreenScraper(Scraper):
             json_data = self._retrieve_URL_as_JSON(url, status_dic)
 
             if not status_dic['status']:
-                # A 404/no-match is expected while trying variants. Keep searching.
-                status_dic['status'] = True
+                # Preserve genuine API errors and cancellation.
                 return None
             if not isinstance(json_data, dict):
                 return None
@@ -1242,6 +1347,8 @@ class ScreenScraper(Scraper):
 
             for index, query_title in enumerate(variants):
                 result = _lookup_title(query_title)
+                if not status_dic['status']:
+                    return []
                 if not result:
                     continue
                 candidate, jeu_dic = result
@@ -1272,6 +1379,8 @@ class ScreenScraper(Scraper):
         # whether to automatically select the first candidate or present the
         # candidate list to the user.
         matches = _search_variants(requested_title)
+        if not status_dic['status']:
+            return None
 
         if matches:
             candidate_list = []
@@ -1319,7 +1428,7 @@ class ScreenScraper(Scraper):
         )
 
         if not status_dic['status']:
-            return []
+            return None
 
         if close_candidates:
             logger.debug(
@@ -1620,7 +1729,7 @@ class ScreenScraper(Scraper):
         title = jeu_dic['noms'][0]['text']
         logger.debug('Game "{}" (ID {})'.format(title, id_str))
         logger.debug('Number of ROMs {} / Number of assets {}'.format(
-            len(jeu_dic['roms']), len(jeu_dic['medias'])))
+            len(jeu_dic.get('roms') or []), len(jeu_dic.get('medias') or [])))
 
         # --- Build candidate_list from ScreenScraper jeu_dic returned by jeuInfos.php ---
         # SS returns one candidate or no candidate.
@@ -2032,7 +2141,7 @@ class ScreenScraper(Scraper):
     # ScreenScraper region for ROM sets containing games from multiple regions.
     def _retrieve_all_assets(self, jeu_dic, status_dic):
         asset_list = []
-        medias_list = jeu_dic['medias']
+        medias_list = jeu_dic.get('medias') or []
 
         for media_dic in medias_list:
             # Find known asset types. ScreenScraper has really a lot of different assets.
@@ -2437,6 +2546,7 @@ AKL_compact_platform_Screenscraper_mapping = {
     'wii': 16,
     'wiiu': 18,
     'switch': 225,
+    'switch2': 296,
     'g7400': 104,
     'scummvm': 123,
     '32x': 19,
